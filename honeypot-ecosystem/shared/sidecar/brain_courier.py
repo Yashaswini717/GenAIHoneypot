@@ -36,7 +36,7 @@ reorder, or drop what reaches the hub.
 
 Working without an LLM key
 --------------------------
-Intent classification does not need one — it is rules plus a RandomForest, so
+Intent classification does not need one — it is rules plus a gradient-boosted model, so
 `/api/v1/intent-classify` works keyless and the adaptive loop is fully
 demonstrable. Only content *generation* needs a model, so decoy bodies come
 from the brain when it can produce them and from local bundles when it cannot.
@@ -57,10 +57,26 @@ import httpx
 
 log = logging.getLogger("sidecar.brain")
 
-#: Classify once a session has this many new commands. One command is rarely
-#: enough to infer intent, and waiting for many wastes the early window where
-#: adapting still changes the attacker's path.
+#: After the first decision, classify again once a session has this many new
+#: commands. One command is rarely enough to infer a *change* of intent, and
+#: waiting for many wastes the window where adapting still changes the
+#: attacker's path.
 CLASSIFY_EVERY = 2
+
+#: The first decision comes after this many commands.
+#:
+#: It was CLASSIFY_EVERY too, and on the cloud honeypot (2026-11) that cost the
+#: very attackers the decoys are for: the logged-in bots stayed 6 to 67
+#: seconds, and the ones that ran a single command (`cat /bin/echo`, the CPU
+#: check before a malware download) never got a decision or a decoy at all.
+#: A first guess from one command is weak, but the window and previous_intent
+#: correct it at the next classification, and a decoy that arrives while the
+#: attacker is still connected is worth more than a better-informed one after.
+FIRST_CLASSIFY_AFTER = 1
+
+#: The node attackers log in to from outside. Its sessions are always the
+#: attacker's own; pivot nodes have to learn whose session they are.
+ENTRY_SENSOR = "node-01-jump"
 
 #: Do not re-classify faster than this, however fast commands arrive. Protects
 #: the brain from a paste-bomb turning into a request flood.
@@ -120,7 +136,12 @@ SESSION_TTL = 3600
 #: brain went on to answer successfully at 26s: the content was generated,
 #: charged for, and thrown away unread. This runs in a background task, so a
 #: long wait here costs nothing.
-GENERATE_TIMEOUT = 300.0
+#:
+#: Five minutes was the same mistake again on OpenRouter's free tier: one
+#: developer_workstation profile took 5 min 38 s (2026-11-03), its first call
+#: alone 3.5 minutes, and all ten files were discarded. Late content still
+#: lands: the broker keeps the environment for its idle TTL after logout.
+GENERATE_TIMEOUT = 600.0
 
 
 @dataclass
@@ -148,10 +169,51 @@ class SessionState:
     #: each -- an attacker who runs the same mysql command five times has told
     #: us one thing, not five.
     tripped: set[str] = field(default_factory=set)
-    #: Credentials the brain generated into this session's content. Per session
-    #: rather than global because they are generated fresh per environment,
-    #: unlike the static bundle values.
-    extra_tokens: list[tuple[str, str]] = field(default_factory=list)
+    #: Who owns the environment, as the proxy recorded it. On a pivot the
+    #: source address is the attacker's own jump host, so this, not src_ip,
+    #: says whose environment the session is in.
+    attacker: str = ""
+    #: The account the session logged in as.
+    username: str = ""
+
+    @property
+    def owner(self) -> str:
+        """Whose environment this session is in."""
+        return self.attacker or self.src_ip
+
+    @property
+    def owner_known(self) -> bool:
+        """Whether a decoy planted now would reach this attacker's environment.
+
+        On node-01 the source address is the attacker's own. On a pivot the
+        first events can still carry the jump host's address as a stand-in (see
+        `attacker`), and a decision made then plants into nobody's environment
+        and is never retried -- which the first-command decision made likely.
+        """
+        return self.sensor in ("", ENTRY_SENSOR) or self.pivot
+
+    @property
+    def pivot(self) -> bool:
+        """Whether this session is on a host the attacker reached from node-01."""
+        return bool(self.attacker) and self.attacker != self.src_ip
+
+    @property
+    def home_user(self) -> str:
+        """Whose home directory the decoys belong in.
+
+        The bundles are written for devuser, the account on node-01. A pivot
+        lands as someone else -- deploy on erp-web, dbadmin on db-01 -- and
+        devuser does not exist there.
+        """
+        if self.pivot and self.username and self.username != "root":
+            return self.username
+        return "devuser"
+
+    def place(self, path: str) -> str:
+        """Where a decoy written for devuser's home goes in this session."""
+        if self.home_user != "devuser" and path.startswith("/home/devuser/"):
+            return f"/home/{self.home_user}/{path[len('/home/devuser/'):]}"
+        return path
 
     @property
     def honeypot_id(self) -> str:
@@ -160,12 +222,14 @@ class SessionState:
         Was the bare sensor name, which is shared by every attacker on the
         node. That made honeytoken attribution collective: a credential used by
         one attacker looked, to the reward calculator, like evidence for
-        everyone's pending decisions. Keyed by source IP it matches how the
+        everyone's pending decisions. Keyed by the attacker it matches how the
         broker isolates environments in the first place, and it survives a
-        returning attacker the same way their container does.
+        returning attacker the same way their container does. On a pivot that
+        is the recorded attacker: the source address there is a jump host, and
+        every attacker's jump host can have the same one.
         """
-        safe_ip = self.src_ip.replace(":", "-") or "unknown"
-        return f"{self.sensor or 'node-01-jump'}-{safe_ip}"
+        safe_ip = (self.attacker or self.src_ip).replace(":", "-") or "unknown"
+        return f"{self.sensor or ENTRY_SENSOR}-{safe_ip}"
 
 
 class BrainCourier:
@@ -190,6 +254,11 @@ class BrainCourier:
         self.resolved = 0
         self.tripped = 0
         self.brain_available: bool | None = None
+        #: Credentials the brain generated, by the attacker whose environment
+        #: they were planted in. They were kept on the session that asked for
+        #: them, but decoys outlive that session: a profile can land after
+        #: logout, and a returning attacker using one tripped nothing.
+        self.generated_tokens: dict[str, set[tuple[str, str]]] = {}
         #: Generation runs alongside the queue rather than in it. Held so a
         #: running task is not garbage collected, and so shutdown can wait.
         self._tasks: set[asyncio.Future] = set()
@@ -206,6 +275,15 @@ class BrainCourier:
             # Dropping adaptive input is survivable; delaying the audit trail
             # is not. The hub branch must never wait on this queue.
             log.warning("brain queue full, dropping an event for adaptation")
+
+    async def feed(self, event: dict[str, Any]) -> None:
+        """Hand an event over, waiting while the queue is full.
+
+        For the courier's own reader of the event file (shipper.CourierFeed).
+        Nothing else waits on that reader, so it can wait rather than drop.
+        """
+        if self.enabled:
+            await self.queue.put(event)
 
     # -- main loop ---------------------------------------------------------
 
@@ -248,8 +326,9 @@ class BrainCourier:
             #
             # /intent-classify resolves the *previous* decision each time it is
             # called again for the same session, so a decision only ever scores
-            # if the session survives long enough to be classified twice. With
-            # CLASSIFY_EVERY = 2 that is four commands. Sessions shorter than
+            # if the session survives long enough to be classified twice: three
+            # commands, the first decision at one and the next two commands
+            # later (FIRST_CLASSIFY_AFTER, CLASSIFY_EVERY). Sessions shorter than
             # that -- a look around and a disconnect, which is the common case,
             # not the edge case -- left a decision pending forever, so the arms
             # the bandit picked most often were the ones it learned least about.
@@ -264,14 +343,30 @@ class BrainCourier:
         if not command:
             return
 
+        # Typed into a pivot through this session (ssh-proxy/pivots.py). The
+        # pivot's own session records and scores the same line; counting it
+        # here as well fired every tripwire and classification twice.
+        if event.get("nested"):
+            if state is not None:
+                state.last_seen = time.time()
+            return
+
         if state is None:
             state = SessionState(
                 session_id=session_id,
                 src_ip=event.get("src_ip", ""),
                 sensor=event.get("sensor", ""),
                 adaptive=bool(event.get("adaptive", True)),
+                username=event.get("username", ""),
             )
             self.sessions[session_id] = state
+        # Read from every command, not just the first: a pivot's earliest events
+        # can carry the fallback owner, its own source address, before the
+        # broker has said whose environment it is. A different value is the
+        # real owner and wins; the fallback never undoes it (the hub's rule).
+        incoming = event.get("attacker")
+        if incoming and (incoming != state.src_ip or not state.attacker):
+            state.attacker = incoming
 
         # A control-arm attacker gets a static honeypot: the same three nodes,
         # the same seeded decoys baked into the images, the same credentials,
@@ -296,7 +391,10 @@ class BrainCourier:
         # an attacker can do and it must not wait for a rate limit.
         await self._check_tripwire(state, command)
 
-        if state.unclassified < CLASSIFY_EVERY:
+        if not state.owner_known:
+            return  # commands keep counting; decide once we know whose session it is
+        due = CLASSIFY_EVERY if state.last_classified else FIRST_CLASSIFY_AFTER
+        if state.unclassified < due:
             return
         if time.time() - state.last_classified < MIN_CLASSIFY_INTERVAL:
             return
@@ -349,6 +447,12 @@ class BrainCourier:
             "session_id": state.session_id,
             "metadata": {"honeypot_id": state.honeypot_id},
         }
+        # What the brain said last time. A window can be nothing but `cd`,
+        # `chmod +x` and the lines of a heredoc -- no evidence of any stage --
+        # and the attacker has not changed stage by typing them. With this the
+        # brain carries the stage forward instead of guessing from nothing.
+        if state.last_intent:
+            payload["previous_intent"] = state.last_intent
         try:
             response = await self.client.post(
                 f"{self.brain_url}/api/v1/intent-classify",
@@ -382,42 +486,45 @@ class BrainCourier:
             log.debug("no decoy bundle defined for action %r", action)
             return
 
-        # The bundle goes in now, and the generated profile follows in the
-        # background if the brain can produce one.
-        #
-        # Not the other way round, and not "wait and plant only the better one":
-        # a full profile is several sequential model calls, so waiting would
-        # stall adaptation for every other attacker behind this one in the queue
-        # and leave this attacker looking at an empty home directory in the
-        # meantime. The bundle is instant and works with no API key at all, so
-        # it is the floor; generated content is the improvement on top.
-        self._spawn(self._generate_and_plant(state, action, intent))
-
-        try:
-            response = await self.client.post(
-                f"{self.broker_url}/session/decoys",
-                json={
-                    "src_ip": state.src_ip,
-                    "action": action,
-                    "intent": intent,
-                    "files": [
-                        {"path": path, "content": body, "mode": mode}
-                        for path, body, mode in files
-                    ],
-                },
-            )
-            response.raise_for_status()
-            self.deployed += 1
-            log.info(
-                "planted %r for %s (intent=%s, %d file(s))",
-                action,
-                state.src_ip,
-                intent,
-                len(files),
-            )
-        except Exception as exc:
-            log.warning("could not plant decoys for %s: %s", state.src_ip, exc)
+        outcome = await self._plant_files(
+            state,
+            action,
+            intent,
+            [{"path": state.place(path), "content": body, "mode": mode} for path, body, mode in files],
+        )
+        if outcome is None:
             return
+        status = outcome.get("status", "ok")
+        if status == "already-planted":
+            # This attacker's environment got these decoys on an earlier visit.
+            # The broker refuses to plant them twice -- that would restore what
+            # the attacker deleted and revert what they edited -- and generating
+            # the profile again would pay for content nothing will place.
+            log.info("%r is already in %s's environment; left as they left it", action, state.src_ip)
+            return
+        if status != "ok":
+            log.info("did not plant %r for %s: %s", action, state.src_ip, status)
+            return
+
+        self.deployed += 1
+        log.info(
+            "planted %r for %s (intent=%s, %d file(s))",
+            action,
+            state.src_ip,
+            intent,
+            outcome.get("planted", len(files)),
+        )
+
+        # The generated profile follows in the background, if the brain can
+        # produce one. Not "wait and plant only the better one": a full profile
+        # is several sequential model calls, so waiting would stall adaptation
+        # for every other attacker behind this one in the queue and leave this
+        # attacker looking at an empty home directory in the meantime. The
+        # bundle is instant and works with no API key at all, so it is the
+        # floor; generated content is the improvement on top. Started only once
+        # the bundle has landed, so a refused or failed plant costs no model
+        # calls.
+        self._spawn(self._generate_and_plant(state, action, intent))
 
         # Only after the files are actually in place. Declaring bait we failed
         # to plant would leave the store claiming an exposure that does not
@@ -454,7 +561,7 @@ class BrainCourier:
         try:
             response = await self.client.post(
                 f"{self.brain_url}/api/v1/decoys/generate",
-                json={"action": action, "honeypot_id": state.honeypot_id},
+                json={"action": action, "honeypot_id": state.honeypot_id, "home_user": state.home_user},
                 timeout=GENERATE_TIMEOUT,
             )
             if response.status_code == 503:
@@ -479,37 +586,49 @@ class BrainCourier:
         for token in body.get("tokens") or []:
             value = token.get("token_value")
             if value and len(value) >= 10:
-                state.extra_tokens.append((token.get("token_type", "generated"), value))
+                self.generated_tokens.setdefault(state.owner, set()).add(
+                    (token.get("token_type", "generated"), value)
+                )
 
-        planted = await self._plant_files(state, f"{action}:generated", intent, files)
-        if planted:
+        outcome = await self._plant_files(state, f"{action}:generated", intent, files)
+        if outcome and outcome.get("status", "ok") == "ok":
             log.info(
-                "planted generated %s for %s (%d file(s), %d tracked credential(s))",
+                "planted generated %s for %s (%d of %d file(s); the rest already existed; "
+                "%d tracked credential(s))",
                 body.get("profile", "?"),
                 state.src_ip,
+                outcome.get("planted", len(files)),
                 len(files),
                 len(body.get("tokens") or []),
             )
 
     async def _plant_files(
         self, state: SessionState, action: str, intent: str, files: list[dict[str, Any]]
-    ) -> bool:
-        """POST a set of files to the broker for placement. Never raises."""
+    ) -> dict[str, Any] | None:
+        """POST a set of files to the broker for placement. Never raises.
+
+        Returns the broker's answer -- `status` is "ok", "already-planted" or
+        "no-active-session" -- or None when the request itself failed.
+        """
         try:
             response = await self.client.post(
                 f"{self.broker_url}/session/decoys",
                 json={
                     "src_ip": state.src_ip,
+                    # Whose environment, and which host in it: on a pivot the
+                    # source address is the jump host, which owns nothing.
+                    "attacker": state.attacker or state.src_ip,
+                    "node": state.sensor,
                     "action": action,
                     "intent": intent,
                     "files": files,
                 },
             )
             response.raise_for_status()
-            return True
+            return response.json()
         except Exception as exc:
             log.warning("could not plant %s for %s: %s", action, state.src_ip, exc)
-            return False
+            return None
 
     # -- tripwire ----------------------------------------------------------
 
@@ -531,9 +650,9 @@ class BrainCourier:
         if not isinstance(command, str):
             return  # malformed event; a substring test would raise on it
 
-        # Static bundle values plus anything the brain generated for this
-        # session specifically.
-        candidates = ALL_TOKEN_VALUES + tuple(state.extra_tokens)
+        # Static bundle values plus anything the brain generated into this
+        # attacker's environment, in this session or an earlier one.
+        candidates = ALL_TOKEN_VALUES + tuple(self.generated_tokens.get(state.owner, ()))
         hits = [
             (token_type, value)
             for token_type, value in candidates

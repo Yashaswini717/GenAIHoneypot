@@ -127,6 +127,12 @@ services:
       NODE_DOMAIN: cs.internal
       SESSION_IDLE_TTL: "${SESSION_IDLE_TTL:-21600}"
       MAX_CONTAINERS: "${MAX_CONTAINERS:-40}"
+      # Nodes kept started and unowned, so a new attacker's shell answers at
+      # once instead of in ~3.4 s under gVisor. 0 (off) locally; the cloud
+      # deploy sets 2. See "Warm sandboxes" in broker.py.
+      WARM_POOL_SIZE: "${WARM_POOL_SIZE:-0}"
+      # "runsc" to sandbox attacker nodes under gVisor; empty for Docker's default.
+      NODE_RUNTIME: "${NODE_RUNTIME:-}"
       LOG_LEVEL: "${LOG_LEVEL:-INFO}"
     volumes:
       # The one place the socket is mounted, and never on an internet-facing
@@ -154,6 +160,15 @@ services:
     environment:
       API_PORT: 8000
       LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      # What the bandit has learned, the honeytokens the brain registered and
+      # its generation log are one SQLite file. Its default place is /app/data,
+      # inside the container, so every recreate -- any `docker compose up -d`
+      # after a change to .env or to the image -- threw away everything learned
+      # since the image was built. On the brain-state volume it survives
+      # recreates and rebuilds. Not /app/data itself: the image copies the
+      # build machine's data/ folder there, local database included, and a new
+      # volume at that path would start as a copy of it.
+      DATABASE_URL: "sqlite:////var/lib/ai-brain/honeypot.db"
       # Without a key the brain still classifies; generation degrades to the
       # sidecar's offline bundles rather than failing the loop.
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
@@ -163,9 +178,27 @@ services:
       # container quietly kept the defaults from config/settings.py. Defaulted
       # here to those same values so behaviour is unchanged when unset.
       OPENAI_BASE_URL: "${OPENAI_BASE_URL:-https://openrouter.ai/api/v1}"
-      # Free model ids on OpenRouter are retired without notice; the previous
-      # default now 404s with "No endpoints found".
-      LLM_MODEL: "${LLM_MODEL:-nex-agi/nex-n2.5-mini:free}"
+      # Free model ids on OpenRouter are retired without notice, and popular
+      # ones get rate-limited upstream: on 2026-11-03 nex-agi/nex-n2.5-mini:free
+      # was gone and both Gemma 4 models answered 429. This one answered in a
+      # second.
+      LLM_MODEL: "${LLM_MODEL:-nvidia/nemotron-3.5-lightning:free}"
+      # Every free model on OpenRouter reasons, and this one thinks until
+      # max_tokens runs out and returns no text unless told not to. "off" sends
+      # reasoning.enabled=false. For a model whose reasoning is mandatory, set
+      # LLM_REASONING= (empty) in .env; OpenRouter's docs say those reject it.
+      LLM_REASONING: "${LLM_REASONING-off}"
+      # Model-written decoys made ahead of time and served once each, because a
+      # profile takes minutes and bots stay seconds (storage/decoy_stock.py).
+      # Kept on the brain-state volume; filled only when a model key is set.
+      DECOY_STOCK_ENABLED: "${DECOY_STOCK_ENABLED:-true}"
+      DECOY_STOCK_PER_KEY: "${DECOY_STOCK_PER_KEY:-2}"
+      # Other free providers work the same way, with far larger quotas than
+      # OpenRouter's 50 requests a day; .env.example lists them. Two traps
+      # found testing them (2026-11-03/04): Gemma 4 on Google AI Studio writes
+      # its reasoning into the reply, no setting turns that off, and two of
+      # five test calls answered 500; Mistral's Medium and Small models are not
+      # in its free plan (0 requests a minute).
     # control reaches the sidecar and broker; uplink is how the model provider
     # is reached.
     #
@@ -179,6 +212,8 @@ services:
     # reach the component that decides what to show them, and uplink is
     # outbound-only, so this does not hand them an egress path either.
     networks: [control, uplink]
+    volumes:
+      - brain-state:/var/lib/ai-brain
 
   sidecar:
     build:
@@ -196,6 +231,8 @@ services:
       EVENT_PATH: /var/spool/honeypot/events.ndjson
       STATE_PATH: /var/lib/sidecar/offset.json
       SPOOL_DIR: /var/lib/sidecar/pending
+      # Events the hub rejected as malformed. Move one back to SPOOL_DIR to resend.
+      DEAD_LETTER_DIR: /var/lib/sidecar/dead-letter
       FLUSH_INTERVAL: "${FLUSH_INTERVAL:-5.0}"
       LOG_LEVEL: "${LOG_LEVEL:-INFO}"
     volumes:
@@ -248,3 +285,4 @@ volumes:
   telemetry:
   hostkeys:
   sidecar-state:
+  brain-state:

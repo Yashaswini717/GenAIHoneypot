@@ -1,6 +1,6 @@
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -49,13 +49,17 @@ class Settings(BaseSettings):
     # LLM Configuration
     llm_provider: LLMProvider = Field(default=LLMProvider.OPENAI, alias="LLM_PROVIDER")
     llm_model: str = Field(
-        default="google/gemini-2.0-flash-exp:free", alias="LLM_MODEL"
+        default="nvidia/nemotron-3.5-lightning:free", alias="LLM_MODEL"
     )
     llm_temperature: float = Field(default=0.7, alias="LLM_TEMPERATURE")
     llm_max_tokens: int = Field(default=2048, alias="LLM_MAX_TOKENS")
     llm_timeout: int = Field(default=60, alias="LLM_TIMEOUT")
     llm_max_retries: int = Field(default=3, alias="LLM_MAX_RETRIES")
     llm_retry_delay: int = Field(default=2, alias="LLM_RETRY_DELAY")
+    # OpenRouter's reasoning switch: "off" sends reasoning.enabled=false, "on"
+    # sends true, empty leaves the model's own default. Every free model there
+    # reasons now, and some think until max_tokens runs out and return no text.
+    llm_reasoning: Literal["", "on", "off"] = Field(default="off", alias="LLM_REASONING")
 
     # OpenAI / OpenRouter
     openai_api_key: Optional[str] = Field(default=None, alias="OPENAI_API_KEY")
@@ -90,6 +94,17 @@ class Settings(BaseSettings):
         alias="DATABASE_URL",
     )
     database_echo: bool = Field(default=False, alias="DATABASE_ECHO")
+
+    # Decoy stock: model-written decoys made ahead of time, each served once
+    # (storage/decoy_stock.py). Kept beside a SQLite database, so on the
+    # brain-state volume in the deployed stack, unless DECOY_STOCK_DIR says
+    # otherwise. The filler only runs when a model key is configured.
+    decoy_stock_enabled: bool = Field(default=True, alias="DECOY_STOCK_ENABLED")
+    decoy_stock_dir: Optional[Path] = Field(default=None, alias="DECOY_STOCK_DIR")
+    decoy_stock_per_key: int = Field(default=2, alias="DECOY_STOCK_PER_KEY")
+    decoy_stock_poll_seconds: float = Field(default=15.0, alias="DECOY_STOCK_POLL_SECONDS")
+    #: Least time between the filler's model calls; it is never in a hurry.
+    decoy_stock_step_seconds: float = Field(default=6.0, alias="DECOY_STOCK_STEP_SECONDS")
 
     # Storage
     output_base_path: Path = Field(
@@ -160,6 +175,12 @@ class Settings(BaseSettings):
             raise ValueError("Max tokens must be positive")
         return v
 
+    @field_validator("llm_reasoning", mode="before")
+    @classmethod
+    def normalise_reasoning(cls, v: object) -> object:
+        """Accept OFF or Off as well as off."""
+        return v.strip().lower() if isinstance(v, str) else v
+
     def get_api_key(self) -> Optional[str]:
         """Get API key based on provider."""
         if self.llm_provider == LLMProvider.OPENAI:
@@ -184,6 +205,23 @@ class Settings(BaseSettings):
                     "AZURE_OPENAI_API_KEY, AZURE_OPENAI_ENDPOINT, and "
                     "AZURE_OPENAI_DEPLOYMENT are required for Azure OpenAI provider"
                 )
+
+    def llm_configured(self) -> bool:
+        """Whether a model can be called at all. Without one, stocking is pointless."""
+        try:
+            self.validate_provider_config()
+        except ValueError:
+            return False
+        return True
+
+    def resolved_decoy_stock_dir(self) -> Path:
+        """Where the decoy stock lives: DECOY_STOCK_DIR, else beside a SQLite database."""
+        if self.decoy_stock_dir:
+            return Path(self.decoy_stock_dir)
+        prefix = "sqlite:///"
+        if self.database_url.startswith(prefix):
+            return Path(self.database_url[len(prefix):]).parent / "decoy-stock"
+        return Path("./data/decoy-stock")
 
 
 # Global settings instance

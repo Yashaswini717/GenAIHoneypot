@@ -40,6 +40,8 @@ from credentials import CredentialStore
 from emitter import EventEmitter
 from experiment import is_adaptive
 from recorder import CommandReconstructor, TranscriptWriter
+from teardown import close_inner
+import pivots
 
 log = logging.getLogger("ssh-proxy.peer")
 
@@ -150,27 +152,30 @@ class PeerGateway:
             "spawned" if target.get("spawned") else "existing",
         )
 
+        backend = shell = None
         try:
             if requested:
                 await self.emitter.emit(events.command(requested))
 
             backend = await _connect_when_ready(target["address"], username)
-            async with backend:
-                async with backend.create_process(
-                    requested,
-                    term_type=term_type if interactive else None,
-                    term_size=term_size[:2] if interactive else None,
-                    encoding=None,
-                ) as shell:
-                    await _pump(process, shell, reconstructor, transcript, events, self.emitter)
+            shell = await backend.create_process(
+                requested,
+                term_type=term_type if interactive else None,
+                term_size=term_size[:2] if interactive else None,
+                encoding=None,
+            )
+            await _pump(process, shell, reconstructor, transcript, events, self.emitter)
         except asyncio.CancelledError:
             raise
         except Exception:
             log.error("pivot session to %s failed", target["hostname"], exc_info=True)
             process.stderr.write(b"Connection to host closed.\r\n")
         finally:
+            # Closed outright rather than waiting for the node; see teardown.py.
+            if backend is not None:
+                await close_inner(backend, shell)
             for command in reconstructor.flush():
-                await self.emitter.emit(events.command(command))
+                await self.emitter.emit(pivots.mark(events, command))
             transcript.close()
             with contextlib.suppress(Exception):
                 process.exit(0)
@@ -229,6 +234,9 @@ class PeerServer(asyncssh.SSHServer):
             owner = self.target.get("owner")
             if owner:
                 self.events.attacker = owner
+                # From here the session that typed the ssh for this pivot
+                # records the same lines this one does; see pivots.py.
+                pivots.TRACKER.opened(self, owner)
                 # Recomputed from the owner rather than the peer address: the
                 # peer here is our own jump host, and assigning a pivot by it
                 # would put an attacker's deepest sessions in the opposite arm
@@ -236,6 +244,7 @@ class PeerServer(asyncssh.SSHServer):
                 self.events.adaptive = is_adaptive(owner)
 
     def connection_lost(self, exc: Exception | None) -> None:
+        pivots.TRACKER.closed(self)
         if self.events is not None:
             _schedule(self.gateway.emitter.emit(self.events.closed()))
 
@@ -359,7 +368,7 @@ async def _pump(
                 break
             transcript.write("o", data)
             for command in reconstructor.feed_output(data):
-                await emitter.emit(events.command(command))
+                await emitter.emit(pivots.mark(events, command))
             process.stdout.write(data)
 
     async def shell_stderr() -> None:
